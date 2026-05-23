@@ -8,7 +8,7 @@ pub use num_traits::float::FloatCore;
 use crate::CurveAffine;
 use core::ops::Neg;
 use ff::{Field, PrimeField};
-use group::Group;
+use group::{Curve, Group};
 use plonky2_maybe_rayon::*;
 
 const BATCH_SIZE: usize = 64;
@@ -57,13 +57,49 @@ fn get_booth_index(window_index: usize, window_size: usize, el: &[u8]) -> i32 {
     }
 }
 
+fn batch_add_slow<C: CurveAffine>(
+    size: usize,
+    buckets: &mut [BucketAffine<C>],
+    points: &[SchedulePoint],
+    bases: &[C],
+) {
+    for SchedulePoint {
+        base_idx,
+        buck_idx,
+        sign,
+    } in points.iter().take(size)
+    {
+        let lhs = match buckets[*buck_idx] {
+            BucketAffine::None => C::Curve::identity(),
+            BucketAffine::Point(a) => a.eval().to_curve(),
+        };
+
+        let rhs = if *sign {
+            bases[*base_idx].to_curve()
+        } else {
+            -bases[*base_idx].to_curve()
+        };
+
+        let sum = lhs + rhs;
+        let sum = sum.to_affine();
+
+        if bool::from(sum.is_identity()) {
+            buckets[*buck_idx] = BucketAffine::None;
+        } else {
+            buckets[*buck_idx] = BucketAffine::Point(Affine::from(&sum));
+        }
+    }
+}
+
 /// Batch addition.
 fn batch_add<C: CurveAffine>(
     size: usize,
     buckets: &mut [BucketAffine<C>],
     points: &[SchedulePoint],
     bases: &[Affine<C>],
+    bases_original: &[C],
 ) {
+    let buckets_before = buckets.to_vec();
     let mut t = vec![C::Base::ZERO; size]; // Stores x2 - x1
     let mut z = vec![C::Base::ZERO; size]; // Stores y2 - y1
     let mut acc = C::Base::ONE;
@@ -113,6 +149,12 @@ fn batch_add<C: CurveAffine>(
         acc *= *z;
     }
 
+    if bool::from(acc.is_zero()) {
+        buckets.clone_from_slice(&buckets_before);
+        batch_add_slow(size, buckets, points, bases_original);
+        return;
+    }
+
     acc = acc
         .invert()
         .expect("Some edge case has not been handled properly");
@@ -142,6 +184,16 @@ fn batch_add<C: CurveAffine>(
             buckets[*buck_idx].set_y(&((lambda * (bases[*base_idx].x - x)) + bases[*base_idx].y));
         } // y_result = lambda * (x1 - x_result) - y1
         buckets[*buck_idx].set_x(&x);
+
+        // If the optimized affine formula produced invalid coordinates,
+        // restore the pre-batch state and recompute this batch using ordinary group addition.
+        if let BucketAffine::Point(a) = &buckets[*buck_idx] {
+            if !bool::from(C::from_xy(a.x, a.y).is_some()) {
+                buckets.clone_from_slice(&buckets_before);
+                batch_add_slow(size, buckets, points, bases_original);
+                return;
+            }
+        }
     }
 }
 
@@ -311,9 +363,9 @@ impl<C: CurveAffine> Schedule<C> {
         self.set.iter().any(|sch| sch.buck_idx == buck_idx)
     }
 
-    fn execute(&mut self, bases: &[Affine<C>]) {
+    fn execute(&mut self, bases: &[Affine<C>], bases_original: &[C]) {
         if self.ptr != 0 {
-            batch_add(self.ptr, &mut self.buckets, &self.set, bases);
+            batch_add(self.ptr, &mut self.buckets, &self.set, bases, bases_original);
             self.ptr = 0;
             self.set
                 .iter_mut()
@@ -321,14 +373,14 @@ impl<C: CurveAffine> Schedule<C> {
         }
     }
 
-    fn add(&mut self, bases: &[Affine<C>], base_idx: usize, buck_idx: usize, sign: bool) {
+    fn add(&mut self, bases: &[Affine<C>], bases_original: &[C], base_idx: usize, buck_idx: usize, sign: bool) {
         if !self.buckets[buck_idx].assign(&bases[base_idx], sign) {
             self.set[self.ptr] = SchedulePoint::new(base_idx, buck_idx, sign);
             self.ptr += 1;
         }
 
         if self.ptr == self.set.len() {
-            self.execute(bases);
+            self.execute(bases, bases_original);
         }
     }
 }
@@ -519,13 +571,13 @@ pub fn msm_best<C: CurveAffine>(coeffs: &[C::Scalar], bases: &[C]) -> C::Curve {
                     j_bucks[buck_idx].add_assign(&bases[base_idx], sign);
                 } else {
                     // also flushes the schedule if full
-                    sched.add(&bases_local, base_idx, buck_idx, sign);
+                    sched.add(&bases_local, bases, base_idx, buck_idx, sign);
                 }
             }
         }
 
         // flush the schedule
-        sched.execute(&bases_local);
+        sched.execute(&bases_local, bases);
 
         // summation by parts
         // e.g. 3a + 2b + 1c = a +
