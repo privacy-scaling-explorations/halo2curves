@@ -95,7 +95,7 @@ fn batch_add<C: CurveAffine>(
                 // Doubling
                 let x_squared = bases[*base_idx].x.square();
                 *z = buckets[*buck_idx].y() + buckets[*buck_idx].y(); // 2y
-                *t = acc * (x_squared + x_squared + x_squared); // acc * 3x^2
+                *t = acc * (x_squared + x_squared + x_squared + C::a()); // acc * (3x^2 + a)
                 acc *= *z;
                 continue;
             }
@@ -557,7 +557,6 @@ mod test {
     use rand_core::OsRng;
 
     use crate::bn256::{Fr, G1Affine, G1};
-    #[cfg(feature = "std")]
     use crate::CurveAffine;
     #[cfg(feature = "std")]
     use ark_std::{end_timer, start_timer};
@@ -644,5 +643,32 @@ mod test {
     #[cfg(feature = "std")]
     fn test_msm_cross() {
         run_msm_cross::<G1Affine>(14, 18);
+    }
+
+    #[test]
+    fn test_msm_forced_doubling() {
+        // With all bases equal and all coefficients equal, every point of a
+        // window lands in the same bucket, so each schedule flush after the
+        // first adds a point to a bucket that already holds a point with the
+        // same x-coordinate, forcing the doubling branch of `batch_add`.
+        // Random inputs (as in `test_msm_cross`) essentially never hit that
+        // branch. n is chosen so that c >= 10 and `msm_best` takes the
+        // scheduler path instead of delegating to `msm_parallel`.
+        fn run<C: CurveAffine>() {
+            const N: usize = 8192;
+            let point = C::Curve::random(OsRng);
+            let base = point.to_affine();
+            let coeff = C::Scalar::random(OsRng);
+            let bases: Vec<_> = (0..N).map(|_| base).collect();
+            let coeffs: Vec<_> = (0..N).map(|_| coeff).collect();
+            let expected = point * (coeff * C::Scalar::from(N as u64));
+            assert_eq!(super::msm_best(&coeffs, &bases), expected);
+        }
+
+        // a = 0
+        run::<G1Affine>();
+        // a != 0: the tangent slope in the doubling is (3x^2 + a) / 2y
+        run::<crate::secp256r1::Secp256r1Affine>();
+        run::<crate::t256::T256Affine>();
     }
 }
